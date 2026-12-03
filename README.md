@@ -624,6 +624,29 @@ Revoking is not rotating: a host that has held a role key has seen everything
 the role protected. `aegis role remove-host` says so. To actually rotate,
 re-import with `--force` and restart whatever holds the old value.
 
+### Nebula devices outside the fleet
+
+A phone, tablet or other machine that Aegis never deploys to joins the mesh
+as a host that keeps its own key, and `aegis nebula mobile-config` writes
+the whole `config.yml` for it: CA, signed certificate, lighthouses with
+their public endpoints, relays and hole punching, matching what nixos-config
+gives a fleet host. The Mobile Nebula app (0.11+) imports that file when
+creating a site.
+
+```bash
+# the host is declared in fudo-entities (kind = "external",
+# nebula-network.local-key = true) and fudo-sync has added it
+nebula-cert keygen -out-key phone.key -out-pub phone.pub
+aegis nebula import-pubkey phone phone.pub
+aegis build nebula
+aegis nebula mobile-config phone --key phone.key -o phone.yml
+# move phone.yml to the device, then delete it and phone.key
+```
+
+Without `--key` the file carries no private key, for a device that
+generated its own and only handed over the public half. The firewall it
+writes answers ping and allows everything outbound; a phone serves nothing.
+
 ### Utility Commands
 
 | Command | Description |

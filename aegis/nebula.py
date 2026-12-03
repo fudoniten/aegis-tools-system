@@ -606,3 +606,94 @@ def iter_lighthouses(hosts: dict[str, HostEntry]) -> Iterator[tuple[str, HostEnt
     for hostname, entry in sorted(hosts.items()):
         if entry.lighthouse:
             yield hostname, entry
+
+
+# ---------------------------------------------------------------------------
+# Configuration for hosts Aegis does not deploy to
+# ---------------------------------------------------------------------------
+
+
+def mobile_config(
+    cfg: NetworkConfig,
+    hosts: dict[str, HostEntry],
+    hostname: str,
+    *,
+    ca_pem: str,
+    cert_pem: str,
+    key_pem: str | None = None,
+) -> dict[str, Any]:
+    """A complete Nebula config.yml for a host outside the fleet.
+
+    For the Mobile Nebula app (which imports a whole config.yml when creating a
+    site, since 0.11) and anything else that runs stock Nebula: everything a
+    NixOS host gets from services/nebula in nixos-config, written out.  The
+    choices mirror that module -- report to and relay through every
+    lighthouse, punch and respond, random listen port -- so a phone behaves
+    like a laptop on the mesh.
+
+    The firewall is the one deliberate difference.  Fleet hosts accept
+    anything from the mesh; a phone serves nothing, so it answers ping and
+    nothing else, and can still reach everything.
+
+    ``key_pem`` is optional because a host that keeps its own key may never
+    have shown it to anyone: without it the config carries no ``pki.key`` and
+    the key is supplied on the device.
+    """
+    entry = hosts.get(hostname)
+    if entry is None:
+        raise NebulaError(f"{hostname} is not on '{cfg.name}'")
+    if entry.lighthouse:
+        raise NebulaError(
+            f"{hostname} is a lighthouse; its configuration comes from nixos-config"
+        )
+
+    lighthouses = [(name, lh) for name, lh in iter_lighthouses(hosts) if lh.endpoints]
+    if not lighthouses:
+        raise NebulaError(
+            f"'{cfg.name}' has no lighthouse with a public endpoint, so nothing "
+            "outside the fleet could find the mesh"
+        )
+    lighthouse_addresses = [lh.address for _, lh in lighthouses]
+
+    pki: dict[str, str] = {"ca": ca_pem, "cert": cert_pem}
+    if key_pem is not None:
+        pki["key"] = key_pem
+
+    return {
+        "pki": pki,
+        "static_host_map": {lh.address: list(lh.endpoints) for _, lh in lighthouses},
+        "lighthouse": {
+            "am_lighthouse": False,
+            "interval": 60,
+            "hosts": lighthouse_addresses,
+        },
+        "relay": {
+            "am_relay": False,
+            "use_relays": True,
+            "relays": lighthouse_addresses,
+        },
+        "listen": {"host": "0.0.0.0", "port": 0},
+        "punchy": {"punch": True, "respond": True},
+        "firewall": {
+            "outbound": [{"port": "any", "proto": "any", "host": "any"}],
+            "inbound": [{"port": "any", "proto": "icmp", "host": "any"}],
+        },
+    }
+
+
+def mobile_config_yaml(config: dict[str, Any]) -> str:
+    """Render ``mobile_config`` as YAML, PEM blocks kept literal."""
+    import yaml
+
+    class _Dumper(yaml.SafeDumper):
+        # No &id001 anchors: the lighthouse and relay lists are the same list,
+        # and spelling it out twice is friendlier to whoever reads the file.
+        def ignore_aliases(self, data: Any) -> bool:
+            return True
+
+    def _str(dumper: yaml.SafeDumper, value: str) -> yaml.Node:
+        style = "|" if "\n" in value else None
+        return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+    _Dumper.add_representer(str, _str)
+    return yaml.dump(config, Dumper=_Dumper, sort_keys=False, default_flow_style=False)
