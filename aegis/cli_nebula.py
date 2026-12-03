@@ -299,6 +299,86 @@ def nebula_fingerprint(
     typer.echo(nebula_mod.cert_fingerprint(cert))
 
 
+@nebula_app.command("mobile-config")
+def nebula_mobile_config(
+    hostname: Annotated[str, typer.Argument(help="Host to write a configuration for")],
+    key: Annotated[Optional[Path], typer.Option("--key", help="The host's private key, to include in the file")] = None,
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", help="Write here instead of standard output")] = None,
+    network: Optional[str] = typer.Option(None, "--network", "-N"),
+    secrets_path: Optional[Path] = typer.Option(None, "--secrets-path", "-s"),
+):
+    """Write a complete config.yml for a host Aegis does not deploy to.
+
+    For a phone or tablet running the Mobile Nebula app, which imports a
+    whole config.yml when creating a site, or any machine running stock
+    Nebula. The host must already be signed ('aegis build nebula').
+
+    The private key is included only with --key: a host that keeps its own
+    key ('--local-key') may have generated it on the device, in which case
+    leave it out and the key stays there. Treat a file written with --key
+    as a secret, and delete it once it is on the device.
+    \b
+    Examples:
+        aegis nebula mobile-config xixi-iphone -o xixi-iphone.yml
+        aegis nebula mobile-config xixi-ipad --key ipad.key -o xixi-ipad.yml
+    """
+    repo = _repo(secrets_path)
+    net = _only_network(repo, network)
+    cfg = nebula_mod.load_network(repo, net)
+    hosts = nebula_mod.all_hosts(repo, net)
+
+    entry = hosts.get(hostname)
+    if entry is None:
+        raise AegisError(
+            f"{hostname} is not on '{net}'. Add it first with 'aegis nebula add-host'."
+        )
+    if not entry.local_key and key is None:
+        raise AegisError(
+            f"Aegis holds {hostname}'s key, encrypted to the host, and this "
+            "command will not decrypt it. Pass --key, or re-add the host with "
+            "--local-key."
+        )
+
+    cert = repo.nebula_host_deploy_path(hostname, net) / f"{net}.crt"
+    if not cert.exists():
+        raise AegisError(
+            f"{hostname} has no certificate yet. Run 'aegis build nebula' first."
+        )
+    ca = repo.nebula_ca_cert_path(net)
+    if not ca.exists():
+        raise AegisError(f"No CA certificate for '{net}' at {ca}")
+    if key is not None and not key.exists():
+        raise AegisError(f"No such file: {key}")
+
+    try:
+        conf = nebula_mod.mobile_config(
+            cfg, hosts, hostname,
+            ca_pem=ca.read_text(),
+            cert_pem=cert.read_text(),
+            key_pem=key.read_text() if key is not None else None,
+        )
+    except nebula_mod.NebulaError as e:
+        raise AegisError(str(e)) from e
+    text = nebula_mod.mobile_config_yaml(conf)
+
+    if output is None:
+        typer.echo(text, nl=False)
+        return
+
+    if key is not None:
+        output.touch(mode=0o600, exist_ok=True)
+        output.chmod(0o600)
+    output.write_text(text)
+    typer.echo(f"Wrote {output} for {hostname} ({entry.address}/{cfg.prefix_length})", err=True)
+    if key is not None:
+        typer.secho(
+            "  contains the private key; delete it once it is on the device",
+            fg=typer.colors.YELLOW, err=True,
+        )
+    else:
+        typer.echo("  no private key included; the device supplies its own", err=True)
+
+
 def build_nebula(
     secrets_path: Optional[Path] = None,
     dry_run: bool = False,

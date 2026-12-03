@@ -332,3 +332,83 @@ def test_fingerprint_is_reported_for_the_blocklist(repo, admin_key):
     fingerprint = nebula.cert_fingerprint(cert)
     assert len(fingerprint) == 64
     assert all(c in "0123456789abcdef" for c in fingerprint)
+
+
+# ---------------------------------------------------------------------------
+# Configuration for hosts outside the fleet
+# ---------------------------------------------------------------------------
+
+CA_PEM = "-----BEGIN NEBULA CERTIFICATE-----\nCA\n-----END NEBULA CERTIFICATE-----\n"
+CERT_PEM = "-----BEGIN NEBULA CERTIFICATE-----\nHOST\n-----END NEBULA CERTIFICATE-----\n"
+KEY_PEM = "-----BEGIN NEBULA X25519 PRIVATE KEY-----\nKEY\n-----END NEBULA X25519 PRIVATE KEY-----\n"
+
+
+def _mesh():
+    cfg = nebula.NetworkConfig(name="fudo", cidr="10.200.0.0/16")
+    hosts = {
+        "arx": nebula.HostEntry(hostname="arx", address="10.200.0.1",
+                                lighthouse=True, endpoints=["198.51.100.1:4242"]),
+        "tribune": nebula.HostEntry(hostname="tribune", address="10.200.0.3",
+                                    lighthouse=True, endpoints=["198.51.100.3:4242"]),
+        # A lighthouse nobody can dial is no use to a phone.
+        "hidden": nebula.HostEntry(hostname="hidden", address="10.200.0.9",
+                                   lighthouse=True),
+        "phone": nebula.HostEntry(hostname="phone", address="10.200.7.10",
+                                  local_key=True),
+    }
+    return cfg, hosts
+
+
+def test_mobile_config_points_at_dialable_lighthouses():
+    cfg, hosts = _mesh()
+    conf = nebula.mobile_config(cfg, hosts, "phone", ca_pem=CA_PEM, cert_pem=CERT_PEM)
+
+    assert conf["static_host_map"] == {
+        "10.200.0.1": ["198.51.100.1:4242"],
+        "10.200.0.3": ["198.51.100.3:4242"],
+    }
+    assert conf["lighthouse"]["hosts"] == ["10.200.0.1", "10.200.0.3"]
+    assert conf["relay"]["relays"] == ["10.200.0.1", "10.200.0.3"]
+    assert conf["lighthouse"]["am_lighthouse"] is False
+    assert conf["punchy"] == {"punch": True, "respond": True}
+
+
+def test_mobile_config_leaves_the_key_out_unless_given():
+    cfg, hosts = _mesh()
+    without = nebula.mobile_config(cfg, hosts, "phone", ca_pem=CA_PEM, cert_pem=CERT_PEM)
+    assert "key" not in without["pki"]
+
+    with_key = nebula.mobile_config(cfg, hosts, "phone", ca_pem=CA_PEM,
+                                    cert_pem=CERT_PEM, key_pem=KEY_PEM)
+    assert with_key["pki"]["key"] == KEY_PEM
+
+
+def test_mobile_config_refuses_lighthouses_and_strangers():
+    cfg, hosts = _mesh()
+    with pytest.raises(nebula.NebulaError, match="lighthouse"):
+        nebula.mobile_config(cfg, hosts, "arx", ca_pem=CA_PEM, cert_pem=CERT_PEM)
+    with pytest.raises(nebula.NebulaError, match="not on"):
+        nebula.mobile_config(cfg, hosts, "nobody", ca_pem=CA_PEM, cert_pem=CERT_PEM)
+
+
+def test_mobile_config_needs_a_reachable_lighthouse():
+    cfg, hosts = _mesh()
+    for entry in hosts.values():
+        entry.endpoints = []
+    with pytest.raises(nebula.NebulaError, match="public endpoint"):
+        nebula.mobile_config(cfg, hosts, "phone", ca_pem=CA_PEM, cert_pem=CERT_PEM)
+
+
+def test_mobile_config_yaml_round_trips_with_literal_pem():
+    import yaml
+
+    cfg, hosts = _mesh()
+    conf = nebula.mobile_config(cfg, hosts, "phone", ca_pem=CA_PEM,
+                                cert_pem=CERT_PEM, key_pem=KEY_PEM)
+    text = nebula.mobile_config_yaml(conf)
+
+    assert yaml.safe_load(text) == conf
+    # PEM blocks stay readable, which is what a person pasting one expects.
+    assert "ca: |" in text
+    assert "-----BEGIN NEBULA CERTIFICATE-----\n" in text
+    assert "&id" not in text and "*id" not in text
