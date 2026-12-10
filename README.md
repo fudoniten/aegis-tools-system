@@ -102,6 +102,12 @@ aegis secret import grafana-admin-password --role grafana \
 aegis secret import smtp-user --host rama \
     --literal mailer@example.com --target /run/mailer/user
 
+# Several environment variables as one file, for a service's EnvironmentFile=.
+# A bare KEY (no '=') is prompted for without echo, so it stays out of history.
+aegis secret import myapp-env --role myapp \
+    --env LOG_LEVEL=info --env DB_PASSWORD --env API_KEY \
+    --target /run/myapp/env --user myapp
+
 # One you want invented rather than handed over.
 aegis secret new ingest-token --host rama --host lambda \
     --target /run/aurelius/token --user aurelius

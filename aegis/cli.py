@@ -1,6 +1,7 @@
 """Aegis CLI - System administration tools for secrets management."""
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -2255,15 +2256,86 @@ def _read_secret_from_stdin(name: str) -> bytes:
     """
     if not sys.stdin.isatty():
         return sys.stdin.buffer.read()
+    return _prompt_hidden(f"Value for secret '{name}': ").encode()
 
+
+def _prompt_hidden(prompt: str) -> str:
+    """Ask twice without echo; refuse a mismatch rather than store a typo."""
     import getpass
 
-    first = getpass.getpass(f"Value for secret '{name}': ")
+    first = getpass.getpass(prompt)
     second = getpass.getpass("Repeat to confirm: ")
     if first != second:
         typer.echo("Error: the two entries did not match.", err=True)
         raise typer.Exit(1)
-    return first.encode()
+    return first
+
+
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Characters that need no quoting in either a systemd EnvironmentFile or a
+# shell 'source'.  Anything else is double-quoted, which both read the same.
+_ENV_BARE = re.compile(r"[A-Za-z0-9_@%+=:,./-]*")
+
+
+def _parse_env_pairs(pairs: list[str]) -> list[tuple[str, Optional[str]]]:
+    """Validate --env arguments.  A bare KEY (no '=') is prompted for later.
+
+    Everything is checked before any prompt, so a typo in the fifth key does
+    not cost the operator four typed passwords.
+    """
+    parsed: list[tuple[str, Optional[str]]] = []
+    seen: set[str] = set()
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not _ENV_KEY.fullmatch(key):
+            typer.echo(
+                f"Error: --env {pair!r}: '{key}' is not a valid variable "
+                f"name (letters, digits and _, not starting with a digit).",
+                err=True,
+            )
+            raise typer.Exit(1)
+        if key in seen:
+            typer.echo(f"Error: --env {key} is given more than once.", err=True)
+            raise typer.Exit(1)
+        if "\n" in value or "\r" in value:
+            typer.echo(
+                f"Error: --env {key}: the value contains a newline, which an "
+                f"environment file cannot hold.  Import it as its own secret "
+                f"with --file or --stdin instead.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        seen.add(key)
+        parsed.append((key, value if sep else None))
+    return parsed
+
+
+def _render_env_file(pairs: list[tuple[str, Optional[str]]]) -> bytes:
+    """KEY=VALUE lines, readable by systemd's EnvironmentFile= and by a shell.
+
+    Values that are not plainly safe are double-quoted with \\ " $ and `
+    escaped: systemd and sh both unescape exactly those inside double quotes,
+    so the value each sees is the one that was given.  Keys given without a
+    value are prompted for here, without echo.
+    """
+    lines = []
+    for key, value in pairs:
+        if value is None:
+            if not sys.stdin.isatty():
+                typer.echo(
+                    f"Error: --env {key} has no value, and there is no "
+                    f"terminal to prompt on.  Use --env {key}=VALUE.",
+                    err=True,
+                )
+                raise typer.Exit(1)
+            value = _prompt_hidden(f"Value for {key}: ")
+            if "\n" in value or "\r" in value:
+                typer.echo(f"Error: {key}: a value cannot contain a newline.", err=True)
+                raise typer.Exit(1)
+        if not _ENV_BARE.fullmatch(value):
+            value = '"' + re.sub(r'([\\"$`])', r"\\\1", value) + '"'
+        lines.append(f"{key}={value}\n")
+    return "".join(lines).encode()
 
 
 
@@ -2416,7 +2488,8 @@ def import_secret(
     name: str = typer.Argument(..., help="Name of the secret; or, in the older two-argument form, the hostname"),
     legacy_name: Optional[str] = typer.Argument(None, help="Deprecated: 'aegis secret import HOST NAME' still works and means '--host HOST'", metavar="[NAME]"),
     file: Optional[Path] = typer.Option(None, "--file", help="Path to secret file (contents are used byte-for-byte)"),
-    literal: Optional[str] = typer.Option(None, "--literal", help="Secret value given on the command line, used exactly as typed with no trailing newline. Visible in shell history and ps; prefer --stdin for real credentials."),
+    literal: List[str] = typer.Option([], "--literal", help="Secret value given on the command line, used exactly as typed with no trailing newline. Visible in shell history and ps; prefer --stdin for real credentials."),
+    env: List[str] = typer.Option([], "--env", "-e", help="KEY=VALUE (repeatable). The secret becomes an environment file of these lines, for systemd's EnvironmentFile=. A bare KEY prompts for its value without echo."),
     stdin: bool = typer.Option(False, "--stdin", help="Read the secret from standard input. Piped input is used byte-for-byte; on a terminal you are prompted without echo."),
     target: Optional[str] = typer.Option(None, "--target", help="Target path on each recipient host (e.g., /run/service/config)"),
     host: List[str] = typer.Option([], "--host", "-H", help="Recipient host (repeatable). Encrypted to that host's master key; a copy per host."),
@@ -2457,6 +2530,10 @@ def import_secret(
       --stdin          read the value from standard input.  Piped input is
                        used byte-for-byte; on a terminal you are prompted
                        twice without echo, and no newline is added.
+      --env K=V ...    several variables at once (repeatable): the secret is
+                       an environment file, one KEY=VALUE line each, ready
+                       for a service's EnvironmentFile=.  Give a bare KEY to
+                       be prompted for that value instead of typing it.
     \b
     Examples:
         aegis secret import my-service-token --host lambda \\
@@ -2469,6 +2546,10 @@ def import_secret(
 
         aegis secret import smtp-user --host lambda \\
             --literal mailer@example.com --target /run/mailer/user
+
+        aegis secret import myapp-env --role myapp \\
+            --env LOG_LEVEL=info --env DB_PASSWORD --env API_KEY \\
+            --target /run/myapp/env --user myapp
 
         aegis secret import ldap-bind-password --role authentik \\
             --file /secure/authentik-ldap.password \\
@@ -2493,18 +2574,31 @@ def import_secret(
     repo = get_secrets_repo(secrets_path)
     repo.ensure_structure()
 
+    # Repeating a single-valued flag would otherwise keep only the last one,
+    # silently -- which for --literal means dropping secrets on the floor.
+    if len(literal) > 1:
+        typer.echo(
+            "Error: --literal takes one value; a secret is one value.\n"
+            "  To import several variables as one environment file, use\n"
+            "  --env KEY=VALUE for each.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
     sources = [s for s, given in (
         ("--file", file is not None),
-        ("--literal", literal is not None),
+        ("--literal", bool(literal)),
         ("--stdin", stdin),
+        ("--env", bool(env)),
     ) if given]
     if len(sources) != 1:
         typer.echo(
-            "Error: give exactly one of --file, --literal or --stdin"
+            "Error: give exactly one of --file, --literal, --stdin or --env"
             + (f" (got {', '.join(sources)})." if sources else "."),
             err=True,
         )
         raise typer.Exit(1)
+    env_pairs = _parse_env_pairs(list(env))
 
     if not host and not role:
         typer.echo(
@@ -2552,8 +2646,10 @@ def import_secret(
     # run that was going to fail anyway.
     if file is not None:
         secret_content = file.read_bytes()
-    elif literal is not None:
-        secret_content = literal.encode()
+    elif literal:
+        secret_content = literal[0].encode()
+    elif env_pairs:
+        secret_content = _render_env_file(env_pairs)
     else:
         secret_content = _read_secret_from_stdin(name)
     if not secret_content:
