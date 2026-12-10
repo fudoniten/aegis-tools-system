@@ -118,7 +118,7 @@ def test_exactly_one_source_is_required(
 ):
     result = _import(repo, *source, input="x")
     assert result.exit_code == 1
-    assert "exactly one of --file, --literal or --stdin" in _out(result)
+    assert "exactly one of --file, --literal, --stdin or --env" in _out(result)
     assert not (repo.host_deploy_path("box") / "secrets" / "tok.age").exists()
 
 
@@ -126,4 +126,81 @@ def test_empty_secret_is_refused(repo: config.SecretsRepo, box: crypto.AgeKeypai
     result = _import(repo, "--literal", "")
     assert result.exit_code == 1
     assert "empty" in _out(result)
+    assert not (repo.host_deploy_path("box") / "secrets" / "tok.age").exists()
+
+
+# --env: several variables as one environment file -------------------------
+
+
+def test_env_pairs_become_an_environment_file(
+    repo: config.SecretsRepo, box: crypto.AgeKeypair,
+):
+    result = _import(repo, "--env", "A=1", "-e", "B=two words",
+                     "--env", "URL=postgres://u:p@h/db?x=1")
+    assert result.exit_code == 0, _out(result)
+    assert _plaintext(repo, box) == (
+        b'A=1\nB="two words"\nURL="postgres://u:p@h/db?x=1"\n')
+
+
+def test_env_file_reads_back_exactly_in_a_shell(
+    repo: config.SecretsRepo, box: crypto.AgeKeypair, tmp_path: Path,
+):
+    """Awkward values survive the quoting: what sh sees is what was given."""
+    import subprocess
+
+    nasty = 'p@ss "w$rd" `x` \\ \'q\' = end '
+    result = _import(repo, "--env", f"PW={nasty}", "--env", "EMPTY=")
+    assert result.exit_code == 0, _out(result)
+
+    envfile = tmp_path / "env"
+    envfile.write_bytes(_plaintext(repo, box))
+    out = subprocess.run(
+        ["sh", "-c", f'. "{envfile}"; printf "%s|%s" "$PW" "$EMPTY"'],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert out == nasty + "|"
+
+
+def test_env_bare_key_is_prompted_for(monkeypatch):
+    import getpass
+
+    import aegis.cli as cli
+
+    answers = iter(["hidden", "hidden"])
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": next(answers))
+    monkeypatch.setattr(cli.sys, "stdin", _Tty())
+
+    pairs = cli._parse_env_pairs(["A=1", "SECRET"])
+    assert cli._render_env_file(pairs) == b"A=1\nSECRET=hidden\n"
+
+
+def test_env_bare_key_without_a_terminal_is_refused(
+    repo: config.SecretsRepo, box: crypto.AgeKeypair,
+):
+    result = _import(repo, "--env", "SECRET", input="")
+    assert result.exit_code == 1
+    assert "--env SECRET=VALUE" in _out(result)
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--env", "1BAD=x"], "not a valid variable name"),
+    (["--env", "A=1", "--env", "A=2"], "more than once"),
+    (["--env", "A=line1\nline2"], "newline"),
+    (["--env", "A=1", "--literal", "x"], "exactly one of"),
+])
+def test_env_bad_input_is_refused_before_writing(
+    repo: config.SecretsRepo, box: crypto.AgeKeypair, args, message,
+):
+    result = _import(repo, *args)
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert not (repo.host_deploy_path("box") / "secrets" / "tok.age").exists()
+
+
+def test_repeated_literal_is_refused_not_truncated(
+    repo: config.SecretsRepo, box: crypto.AgeKeypair,
+):
+    result = _import(repo, "--literal", "A=1", "--literal", "B=2")
+    assert result.exit_code == 1
+    assert "--env KEY=VALUE" in _out(result)
     assert not (repo.host_deploy_path("box") / "secrets" / "tok.age").exists()
