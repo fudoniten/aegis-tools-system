@@ -326,7 +326,21 @@ def plan_user_removal(repo: config.SecretsRepo, username: str) -> Removal:
             repo.host_deploy_path(host) / "users" / username
             for host in repo.list_hosts()
         ],
+        *[
+            repo.user_ssh_deploy_path(host, username)
+            for host in repo.list_deployed_hosts()
+        ],
     )
+
+    # Their per-host SSH login keys: the key directory goes with the paths
+    # above, and the manifest entry that delivers it has to go too, or the
+    # host is left with a decrypt unit for a file that no longer exists.
+    from . import user_ssh
+    for host in repo.list_deployed_hosts():
+        manifest = host_secrets.load_host_manifest(repo.deploy_path, host)
+        if user_ssh.entry_name(username) in manifest.secrets:
+            removal.edits.append(_drop_manifest_secrets(
+                repo, host, [user_ssh.entry_name(username)]))
 
     removal.warnings.append(
         "Their secrets are encrypted to this key. Anything only they could "

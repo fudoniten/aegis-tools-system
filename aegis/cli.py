@@ -437,7 +437,8 @@ def build(
     """Generate missing secrets for all configured hosts.
 
     With no subcommand this runs every step, in order:
-    role keys, role secrets, SSH host keys, Nexus keys, keytabs, user secrets.
+    role keys, role secrets, SSH host keys, Nexus keys, keytabs, Nebula
+    certificates, user secrets, user SSH keys.
     Name a subcommand to run one of them on its own.
 
     Nothing here replaces key material that already exists; see
@@ -468,6 +469,7 @@ def _build_everything(secrets_path: Optional[Path], dry_run: bool) -> None:
         typer.echo("  [dry-run] Would run: build keytabs")
         typer.echo("  [dry-run] Would run: build nebula")
         typer.echo("  [dry-run] Would run: build user-secrets")
+        typer.echo("  [dry-run] Would run: build user-ssh-keys")
         return
 
     # Run each build step
@@ -491,6 +493,13 @@ def _build_everything(secrets_path: Optional[Path], dry_run: bool) -> None:
 
     typer.echo("\n--- Building User Secrets ---")
     build_user_secrets(secrets_path=secrets_path, dry_run=False, user=None)
+
+    typer.echo("\n--- Building User SSH Keys ---")
+    build_user_ssh_keys(
+        secrets_path=secrets_path, dry_run=False, user=None, host=None,
+        rotate=False, yes=False, passphrase_file=None, no_passphrase=False,
+        skip_if_no_passphrase=True,
+    )
 
     typer.secho("\nBuild complete!", fg=typer.colors.GREEN)
 
@@ -1944,6 +1953,157 @@ def _process_user_secrets_dir_with_manifest(
         built.append(secret_name)
 
     return built, written, errors
+
+
+USER_SSH_PASSPHRASE_ENV = "AEGIS_USER_SSH_PASSPHRASE"
+
+
+def _user_ssh_passphrase(
+    username: str,
+    passphrase_file: Optional[Path],
+    no_passphrase: bool,
+    interactive: bool,
+) -> Optional[str]:
+    """The passphrase to lock a user's new SSH keys with, or None if unknown.
+
+    In order: --no-passphrase (empty), --passphrase-file, $AEGIS_USER_SSH_PASSPHRASE,
+    then a prompt -- only when a terminal is attached.
+    """
+    if no_passphrase:
+        return ""
+    if passphrase_file is not None:
+        value = passphrase_file.read_text().rstrip("\n")
+        if not value:
+            typer.echo(f"Error: {passphrase_file} is empty", err=True)
+            raise typer.Exit(1)
+        return value
+    env_value = os.environ.get(USER_SSH_PASSPHRASE_ENV)
+    if env_value:
+        return env_value
+    if not interactive:
+        return None
+    return typer.prompt(
+        f"Passphrase for {username}'s new SSH keys "
+        "(use the one their existing Aegis keys have)",
+        hide_input=True,
+        confirmation_prompt=True,
+    )
+
+
+@build_app.command("user-ssh-keys")
+def build_user_ssh_keys(
+    secrets_path: Optional[Path] = typer.Option(None, "--secrets-path", "-s", help="Path to the aegis-secrets repo (default: $AEGIS_SYSTEM)"),
+    dry_run: bool = typer.Option(False, "--dry-run", "-n"),
+    user: Optional[str] = typer.Option(None, "--user", "-u", help="Only this user"),
+    host: Optional[str] = typer.Option(None, "--host", "-H", help="Only this host"),
+    rotate: Annotated[bool, typer.Option("--rotate", help="Generate NEW keys even where they exist (e.g. to change the passphrase)")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation prompt for --rotate")] = False,
+    passphrase_file: Annotated[Optional[Path], typer.Option("--passphrase-file", help=f"Read the key passphrase from this file (else ${USER_SSH_PASSPHRASE_ENV}, else a prompt)")] = None,
+    no_passphrase: Annotated[bool, typer.Option("--no-passphrase", help="Generate keys with no passphrase (readable by anyone holding an admin key)")] = False,
+    skip_if_no_passphrase: bool = typer.Option(False, hidden=True),
+):
+    """Generate per-host SSH login keys for users.
+
+    Each user's 'ssh_key_hosts' (see 'aegis user set-ssh-key-hosts') gets an
+    ed25519 keypair of the user's own on every host it names.  The private
+    half is delivered to /run/aegis/user-ssh/<user>/id_ed25519, owned by the
+    user; the public half is written in the clear to
+    deploy/hosts/<host>/user-ssh/<user>/id_ed25519.pub for the NixOS config
+    to authorize fleet-wide.
+
+    Keys are passphrase-protected unless --no-passphrase is given: every
+    Aegis file is also readable with an admin key, and the passphrase is what
+    stops that from being a login.  The passphrase is asked for only when a
+    key has to be generated.  Use the same one for all of a user's keys, so
+    one ssh-add works anywhere -- nothing here can check that it matches.
+
+    Keys for hosts a user no longer lists are deleted, which revokes them
+    once the NixOS config is rebuilt against this repo.
+    \b
+    Examples:
+        aegis build user-ssh-keys                     fill in what is missing
+        aegis build user-ssh-keys --user niten --rotate --yes
+        aegis build user-ssh-keys --passphrase-file ~/.niten-ssh-pass
+    """
+    from . import user_ssh
+
+    repo = get_secrets_repo(secrets_path)
+
+    if user is not None and repo.get_user_config(user) is None:
+        typer.echo(f"Error: no such user: {user}", err=True)
+        raise typer.Exit(1)
+
+    the_plan = user_ssh.plan(
+        repo,
+        users=[user] if user else None,
+        hosts=[host] if host else None,
+        rotate=rotate,
+    )
+
+    if not the_plan.generate and not the_plan.prune:
+        typer.echo(f"  {len(the_plan.keep)} user SSH key(s) up to date")
+        if not dry_run:
+            user_ssh.sync_manifests(repo, {h for _, h in the_plan.keep})
+        return
+
+    if dry_run:
+        for username, hostname in the_plan.generate:
+            typer.echo(f"  [dry-run] Would generate {username}'s key on {hostname}")
+        for username, hostname in the_plan.prune:
+            typer.echo(f"  [dry-run] Would remove {username}'s key from {hostname}")
+        return
+
+    if rotate and not yes:
+        rotating = [p for p in the_plan.generate
+                    if user_ssh.key_paths(repo, p[1], p[0])[0].exists()]
+        if rotating:
+            typer.secho(
+                f"--rotate replaces {len(rotating)} existing key(s); "
+                "anything holding the old ones stops working.",
+                fg=typer.colors.YELLOW,
+            )
+            if not typer.confirm("Generate new keys?"):
+                raise typer.Abort()
+
+    touched: set[str] = set()
+
+    for username, hostname in the_plan.prune:
+        user_ssh.prune(repo, username, hostname)
+        touched.add(hostname)
+        typer.echo(f"  {hostname}: removed {username}'s key (no longer listed)")
+
+    if the_plan.generate:
+        admin_keys = admin_recipients(repo)
+        interactive = sys.stdin.isatty()
+        for username in the_plan.users_to_generate():
+            passphrase = _user_ssh_passphrase(
+                username, passphrase_file, no_passphrase, interactive)
+            if passphrase is None:
+                message = (
+                    f"  {username}: keys to generate but no passphrase "
+                    f"(no terminal; set ${USER_SSH_PASSPHRASE_ENV}, "
+                    f"--passphrase-file or --no-passphrase)")
+                if skip_if_no_passphrase:
+                    typer.secho(message + " -- skipped", fg=typer.colors.YELLOW)
+                    continue
+                typer.echo("Error: " + message.strip(), err=True)
+                raise typer.Exit(1)
+            if not passphrase:
+                typer.secho(
+                    f"  Warning: {username}'s keys have no passphrase; an admin "
+                    "key is enough to use them.",
+                    fg=typer.colors.YELLOW,
+                )
+            for u, hostname in the_plan.generate:
+                if u != username:
+                    continue
+                keypair = user_ssh.generate(
+                    repo, username, hostname, passphrase, admin_keys)
+                touched.add(hostname)
+                typer.echo(f"  {hostname}: generated {username}'s key")
+                typer.echo(f"    {keypair.public_key}")
+
+    user_ssh.sync_manifests(repo, touched | {h for _, h in the_plan.keep})
 
 
 @build_app.command("bundles")
@@ -3541,6 +3701,49 @@ def set_user_hosts(
             fg=typer.colors.YELLOW,
         )
     typer.echo(f"Next: 'aegis build user-secrets --user {username}'.")
+
+
+@user_app.command("set-ssh-key-hosts")
+def set_user_ssh_key_hosts(
+    username: str = typer.Argument(..., help="Username"),
+    hosts: str = typer.Argument(..., help=(
+        "Comma-separated hosts that get an SSH login key of this user's own "
+        "(same syntax as set-hosts: hostnames, '*', 'role:<role>').  An empty "
+        "string removes them all.")),
+    secrets_path: Optional[Path] = typer.Option(None, "--secrets-path", "-s", help="Path to the aegis-secrets repo (default: $AEGIS_SYSTEM)"),
+):
+    """Choose the hosts that get a per-host SSH login key for a user.
+
+    Typically the user's desktops and laptops: each gets its own keypair,
+    and the public halves are authorized for the user across the fleet.
+    Independent of 'set-hosts', which is about secrets, not login keys.
+    \b
+    Examples:
+        aegis user set-ssh-key-hosts niten crux,jazz,system7
+        aegis user set-ssh-key-hosts niten ''        revoke every key
+    """
+    from . import user_ssh
+
+    repo = get_secrets_repo(secrets_path)
+    user_config = repo.get_user_config(username)
+    if user_config is None:
+        typer.echo(f"Error: no such user: {username}", err=True)
+        raise typer.Exit(1)
+    before = user_ssh.desired_hosts(repo, user_config)
+    user_config.ssh_key_hosts = (
+        _parse_user_hosts(repo, hosts) if hosts.strip() else [])
+    repo.set_user_config(user_config)
+    after = user_ssh.desired_hosts(repo, user_config)
+
+    typer.echo(
+        f"{username}: SSH keys on {', '.join(user_config.ssh_key_hosts) or 'no hosts'}"
+        f" (currently {len(after)} host(s): {', '.join(sorted(after)) or '-'})")
+    if after - before:
+        typer.echo(f"  Gains: {', '.join(sorted(after - before))}")
+    if before - after:
+        typer.echo(f"  Loses: {', '.join(sorted(before - after))} "
+                   "(keys deleted on the next build)")
+    typer.echo(f"Next: 'aegis build user-ssh-keys --user {username}'.")
 
 
 @user_app.command("set-repo")

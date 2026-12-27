@@ -176,6 +176,7 @@ aegis build ssh-keys
 aegis build nexus-keys
 aegis build keytabs
 aegis build user-secrets
+aegis build user-ssh-keys
 
 # Report drift between src/ and deploy/ (changes nothing, exits 1 on errors)
 aegis check
@@ -511,6 +512,38 @@ the user repo even though values are encrypted.
 To try a local checkout before it is pushed:
 `aegis user pull alice --source ~/src/aegis-secrets-alice`, or set
 `AEGIS_USER_REPO_ALICE` (dashes in a username become underscores).
+
+### User SSH login keys
+
+A user can have an SSH keypair of their own generated on each of their
+desktops and laptops, so that logging in from any of them needs no key copied
+around by hand:
+
+```bash
+aegis user set-ssh-key-hosts niten crux,jazz,system7   # same syntax as --hosts
+aegis build user-ssh-keys                              # asks for a passphrase
+```
+
+Each host gets `deploy/hosts/<host>/user-ssh/<user>/id_ed25519.age`
+(host + admin set, delivered by a `[secrets.user-ssh-<user>]` manifest entry to
+`/run/aegis/user-ssh/<user>/id_ed25519`, owned by the user, mode 0400) and
+`id_ed25519.pub` in the clear beside it.  Aegis only makes and delivers the
+keys: authorizing the `.pub` files is the NixOS config's job, which can read
+every `deploy/hosts/*/user-ssh/<user>/*.pub` at evaluation time.
+
+The keys are passphrase-protected unless `--no-passphrase` is given.  That
+matters here more than anywhere else: every Aegis file is also readable with
+an admin key, so an unlocked login key would make an admin key plus this
+repository a login as the user on every host that trusts it.  The passphrase
+is asked for only when a key has to be generated (or taken from
+`--passphrase-file` / `$AEGIS_USER_SSH_PASSPHRASE`); use the same one for all
+of a user's keys.  A full `aegis build` with no terminal and no passphrase
+source skips this step rather than failing.  The passphrase cannot be changed
+on the host, since the file is rewritten from the ciphertext; use
+`aegis build user-ssh-keys --user <u> --rotate` instead.
+
+Removing a host from the list deletes its key on the next build, which
+revokes it once the NixOS config is rebuilt.
 
 ### Host, User and Secret Commands
 
