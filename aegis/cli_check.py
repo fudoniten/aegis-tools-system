@@ -803,6 +803,8 @@ def _check_users(repo: config.SecretsRepo, report: Report) -> None:
                     f"aegis build user-secrets --user {username}",
                 )
 
+        _check_user_ssh_keys(repo, report, username, user_config, scope)
+
         for hostname in repo.list_deployed_hosts():
             user_dir = repo.host_deploy_path(hostname) / "users" / username
             if not user_dir.is_dir():
@@ -815,6 +817,73 @@ def _check_users(repo: config.SecretsRepo, report: Report) -> None:
                     f"host list -- removing access does not delete deployed secrets",
                     f"rm -r {user_dir}",
                 )
+
+
+def _check_user_ssh_keys(
+    repo: config.SecretsRepo,
+    report: Report,
+    username: str,
+    user_config: config.UserConfig,
+    scope: str,
+) -> None:
+    """A user's per-host SSH login keys: missing, stray or undeclared."""
+    from . import user_ssh
+
+    if not user_config.ssh_key_hosts:
+        return
+
+    unknown = repo.unknown_user_host_entries(user_config.ssh_key_hosts)
+    if unknown:
+        report.warn(
+            scope,
+            f"ssh_key_hosts names no such host or role: {', '.join(unknown)}",
+            f"aegis user set-ssh-key-hosts {username} ...",
+        )
+
+    resolved = repo.resolve_host_entries(user_config.ssh_key_hosts)
+    wanted = user_ssh.desired_hosts(repo, user_config)
+    no_key = sorted(
+        h for h in resolved
+        if (c := repo.get_host_config(h)) is not None and not c.age_pubkey)
+    if no_key:
+        report.warn(
+            scope,
+            f"ssh_key_hosts includes host(s) with no age key, so no SSH key "
+            f"can be built for them: {', '.join(no_key)}",
+            "aegis host set-key <host> <age-pubkey>",
+        )
+
+    missing = sorted(
+        h for h in wanted
+        if not all(p.exists() for p in user_ssh.key_paths(repo, h, username)))
+    if missing:
+        report.error(
+            scope,
+            f"no SSH login key built yet on: {', '.join(missing)}",
+            f"aegis build user-ssh-keys --user {username}",
+        )
+
+    for hostname in sorted(wanted - set(missing)):
+        manifest = host_secrets.load_host_manifest(repo.deploy_path, hostname)
+        if user_ssh.entry_name(username) not in manifest.secrets:
+            report.error(
+                scope,
+                f"SSH login key on {hostname} is not in its manifest, so the "
+                f"host never decrypts it",
+                f"aegis build user-ssh-keys --user {username}",
+            )
+
+    stray = sorted(
+        h for h in repo.list_deployed_hosts()
+        if h not in wanted
+        and repo.user_ssh_deploy_path(h, username).is_dir())
+    if stray:
+        report.error(
+            scope,
+            f"still has an SSH login key on {', '.join(stray)}, which "
+            f"ssh_key_hosts no longer lists -- it stays authorized until removed",
+            f"aegis build user-ssh-keys --user {username}",
+        )
 
 
 def _check_uncommitted(repo: config.SecretsRepo, report: Report) -> None:
@@ -1280,6 +1349,10 @@ def _refresh_manifest(repo: config.SecretsRepo, hostname: str) -> None:
                 name=name,
                 placement=host_placement(repo, hostname, f"secret:{name}"),
             )
+
+    # Per-host user SSH login keys: one entry per key directory on disk.
+    from . import user_ssh
+    user_ssh.reconcile_manifest(repo, hostname, manifest)
 
     # Role membership drives both the roles list and an entry per role secret,
     # so a target changed in src/roles/<role>.toml reaches every member here.

@@ -61,6 +61,8 @@ def generate_ssh_keypair(
     key_type: str,
     comment: str,
     bits: int | None = None,
+    passphrase: str = "",
+    kdf_rounds: int | None = None,
 ) -> SSHKeypair:
     """Generate an SSH keypair.
     
@@ -68,6 +70,11 @@ def generate_ssh_keypair(
         key_type: Key type (ed25519, ecdsa, rsa)
         comment: Comment for the key
         bits: Key size in bits (for RSA/ECDSA)
+        passphrase: Passphrase for the private key; empty for none.  Note
+            that ssh-keygen takes it on its command line, so it is briefly
+            visible to other processes on the machine running the build.
+        kdf_rounds: bcrypt KDF rounds (``ssh-keygen -a``) for a passphrase-
+            protected key; ssh-keygen's default if unset.
         
     Returns:
         SSHKeypair with private and public keys
@@ -78,10 +85,12 @@ def generate_ssh_keypair(
         cmd = [
             "ssh-keygen",
             "-t", key_type,
-            "-N", "",  # No passphrase
+            "-N", passphrase,
             "-f", str(key_path),
             "-C", comment,
         ]
+        if passphrase and kdf_rounds is not None:
+            cmd.extend(["-a", str(kdf_rounds)])
         
         if bits is not None:
             cmd.extend(["-b", str(bits)])
